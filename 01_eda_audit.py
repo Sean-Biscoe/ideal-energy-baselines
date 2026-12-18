@@ -19,8 +19,8 @@ if "study_class" in home.columns:
 
 for start_col, end_col in [("start_time", "end_time"), ("starttime", "endtime")]:
     if start_col in home.columns and end_col in home.columns:
-        s = pd.to_datetime(home[start_col], errors="coerce")
-        e = pd.to_datetime(home[end_col], errors="coerce")
+        s = pd.to_datetime(home[start_col], dayfirst=True, errors="coerce")
+        e = pd.to_datetime(home[end_col], dayfirst=True, errors="coerce")
         days = (e - s).dt.total_seconds() / 86400
         print(f"\nParticipation duration (days): mean={days.mean():.1f}, median={days.median():.1f}, min={days.min():.1f}, max={days.max():.1f}")
 
