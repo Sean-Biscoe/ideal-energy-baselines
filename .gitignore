@@ -1,4 +1,4 @@
-# Raw IDEAL archives & extracted dataset directories (30+ GB)
+#Raw IDEAL archives & extracted dataset directories (30+ GB)
 *.zip
 auxiliarydata/
 coding/
@@ -6,17 +6,17 @@ documentation/
 household_sensors/
 metadata/
 
-# Generated daily dataset (rebuilt from zips via 02_build_daily_dataset.py)
+#Daily dataset
 processed/
 
-# Python virtual environment & caches
+#Python virtual environment & caches
 .venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
 
-# IDE / OS
+#IDE / OS
 .vscode/
 .DS_Store
 *.log
