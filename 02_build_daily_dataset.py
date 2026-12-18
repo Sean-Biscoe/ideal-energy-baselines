@@ -11,7 +11,6 @@ Outputs (under ./processed/):
 from __future__ import annotations
 
 import re
-import time
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -19,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-#Reading from the unzipped files
+#Reading from the zipped files
 BASE_DIR = Path(__file__).resolve().parent
 META_ZIP = BASE_DIR / "metadata_and_surveys.zip"
 SENSORS_ZIP = BASE_DIR / "household_sensors.zip"
@@ -51,8 +50,8 @@ def load_metadata(meta_zip: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
 
     return home, location, weatherfeed
 
-#Finds most common values and drops missing values
-def _mode_or_na(series: pd.Series) -> object:
+#Finds most common value and drops missing values
+def most_common_value(series: pd.Series) -> object:
     counts = series.dropna().value_counts()
     return counts.index[0] if not counts.empty else pd.NA
 
@@ -96,15 +95,15 @@ def build_daily_weather(sensors_zip: Path, weatherfeed: pd.DataFrame) -> pd.Data
     cond = (
         w[w["weather_type"] == "conditions"]
         .groupby(["locationid", "date"])["value"]
-        .agg(weather_condition=_mode_or_na)
+        .agg(weather_condition=most_common_value)
     )
 
     daily = pd.concat([temp, hum, wind, cond], axis=1).reset_index()
     daily["hdd_15_5"] = np.maximum(0.0, 15.5 - daily["temp_mean_c"])
     return daily
 
-#Scans auxillarydata.zip and maps each homeid to its compressed files
-def _index_auxiliary_files(zf: zipfile.ZipFile) -> dict[str, dict[int, list[str]]]:
+#Scans auxiliarydata.zip and maps each homeid to its compressed files
+def find_home_sensor_files(zf: zipfile.ZipFile) -> dict[str, dict[int, list[str]]]:
     index: dict[str, dict[int, list[str]]] = {
         "hourly_gas": defaultdict(list),
         "hourly_elec": defaultdict(list),
@@ -133,8 +132,8 @@ def _index_auxiliary_files(zf: zipfile.ZipFile) -> dict[str, dict[int, list[str]
 
     return index
 
-#Reads the electricity files
-def _read_hourly_csv(zf: zipfile.ZipFile, member: str, col_name: str, floor_hour: bool = False) -> pd.Series:
+#Reads hourly electricity or propagation files (mean per hour)
+def read_hourly_mean(zf: zipfile.ZipFile, member: str, col_name: str, floor_hour: bool = False) -> pd.Series:
     with zf.open(member) as f:
         df = pd.read_csv(
             f,
@@ -148,8 +147,8 @@ def _read_hourly_csv(zf: zipfile.ZipFile, member: str, col_name: str, floor_hour
     df = df.groupby("time", as_index=True)[col_name].mean()
     return df
 
-#Reads the gas files
-def _read_hourly_sum_csv(zf: zipfile.ZipFile, member: str, col_name: str) -> pd.Series:
+#Reads hourly gas files (sum per hour)
+def read_hourly_sum(zf: zipfile.ZipFile, member: str, col_name: str) -> pd.Series:
     with zf.open(member) as f:
         df = pd.read_csv(
             f,
@@ -177,7 +176,7 @@ def process_home_energy(
     #Gas hourly energy (Wh)
     gas_files = aux_index["hourly_gas"].get(hid, [])
     if gas_files:
-        gas_wh = pd.concat([_read_hourly_sum_csv(zf, p, "gas_wh") for p in gas_files]).groupby(level=0).sum()
+        gas_wh = pd.concat([read_hourly_sum(zf, p, "gas_wh") for p in gas_files]).groupby(level=0).sum()
         gas_wh = gas_wh.where(gas_wh >= 0)
         hdf["gas_wh"] = gas_wh.reindex(hourly_idx)
     else:
@@ -187,7 +186,7 @@ def process_home_energy(
     pg_files = aux_index["prop_gas"].get(hid, [])
     if pg_files:
         gas_prop = pd.concat(
-            [_read_hourly_csv(zf, p, "gas_prop", floor_hour=True) for p in pg_files]
+            [read_hourly_mean(zf, p, "gas_prop", floor_hour=True) for p in pg_files]
         ).groupby(level=0).max()
         hdf["gas_prop"] = gas_prop.reindex(hourly_idx)
     else:
@@ -196,7 +195,7 @@ def process_home_energy(
     #Electric mains combined hourly mean power (W -> Wh over 1h)
     elec_files = aux_index["hourly_elec"].get(hid, [])
     if elec_files:
-        elec_w = pd.concat([_read_hourly_csv(zf, p, "elec_w") for p in elec_files]).groupby(level=0).mean()
+        elec_w = pd.concat([read_hourly_mean(zf, p, "elec_w") for p in elec_files]).groupby(level=0).mean()
         elec_w = elec_w.where(elec_w >= 0)
         hdf["elec_w"] = elec_w.reindex(hourly_idx)
     else:
@@ -206,13 +205,13 @@ def process_home_energy(
     pe_files = aux_index["prop_elec"].get(hid, [])
     if pe_files:
         elec_prop = pd.concat(
-            [_read_hourly_csv(zf, p, "elec_prop", floor_hour=True) for p in pe_files]
+            [read_hourly_mean(zf, p, "elec_prop", floor_hour=True) for p in pe_files]
         ).groupby(level=0).max()
         hdf["elec_prop"] = elec_prop.reindex(hourly_idx)
     else:
         hdf["elec_prop"] = np.nan
 
-    #Mask the server-error houses
+    #Mask the server-error hours
     bad_mask = hdf.index.isin(KNOWN_BAD_HOURS)
     hdf.loc[bad_mask, ["gas_wh", "gas_prop", "elec_w", "elec_prop"]] = np.nan
 
@@ -266,9 +265,8 @@ def process_home_energy(
         ]
     ]
 
-#Joins daily weather, regional stations outside Edinburgh began later (27-11-2027)
+#Joins daily weather, regional stations outside Edinburgh began later (27-11-2017)
 def attach_weather_with_fallback(daily_df: pd.DataFrame, weather_df: pd.DataFrame) -> pd.DataFrame:
-    """Join daily weather by (location, date), falling back to Edinburgh before regional feeds start."""
     weather_cols = [
         "temp_mean_c",
         "temp_min_c",
@@ -338,29 +336,28 @@ def build_home_summary(daily_df: pd.DataFrame, home_df: pd.DataFrame) -> pd.Data
 
 #Builds dataset
 def main() -> None:
-    t0 = time.perf_counter()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    print("[1/4] Loading metadata...")
+    print("Loading metadata...")
     home_df, _, weatherfeed_df = load_metadata(META_ZIP)
-    print(f"      Loaded {len(home_df)} homes across {home_df['location'].nunique()} locations.")
+    print(f"Loaded {len(home_df)} homes across {home_df['location'].nunique()} locations.")
 
-    print("[2/4] Aggregating weather readings from household_sensors.zip...")
+    print("Building daily weather summaries...")
     weather_df = build_daily_weather(SENSORS_ZIP, weatherfeed_df)
-    print(f"      Built {len(weather_df):,} daily weather rows.")
+    print(f"Built {len(weather_df):,} daily weather rows.")
 
-    print("[3/4] Aggregating hourly gas, electricity, and propagation from auxiliarydata.zip...")
+    print("Processing hourly gas, electricity, and propagation files...")
     home_frames: list[pd.DataFrame] = []
     with zipfile.ZipFile(AUX_ZIP) as zf:
-        aux_index = _index_auxiliary_files(zf)
+        aux_index = find_home_sensor_files(zf)
         for i, (_, row) in enumerate(home_df.sort_values("homeid").iterrows(), start=1):
             home_frames.append(process_home_energy(zf, aux_index, row))
             if i % 50 == 0 or i == len(home_df):
-                print(f"      Processed {i}/{len(home_df)} homes ({time.perf_counter() - t0:.1f}s)")
+                print(f"Processed {i}/{len(home_df)} homes")
 
     daily_energy = pd.concat(home_frames, ignore_index=True)
 
-    print("[4/4] Merging weather, calendar features, and home metadata...")
+    print("Merging weather, calendar features, and home metadata...")
     #Joins the home metadata first so the location is available for weather join
     daily = daily_energy.merge(home_df, on="homeid", how="left")
     daily = attach_weather_with_fallback(daily, weather_df)
@@ -416,16 +413,14 @@ def main() -> None:
     daily.to_csv(csv_path, index=False)
     home_summary.to_csv(summary_path, index=False)
 
-    elapsed = time.perf_counter() - t0
-    print("\n=== Build Complete ===")
-    print(f"Elapsed: {elapsed:.1f}s")
+    print("\nBuild complete.")
     print(f"Rows: {len(daily):,} | Homes: {daily['homeid'].nunique()} | Columns: {daily.shape[1]}")
     print(f"Date range: {daily['date'].min().date()} to {daily['date'].max().date()}")
-    print(f"Valid gas days (>=22h, no >60kWh/h spike): {daily['gas_day_clean'].sum():,} ({daily['gas_day_clean'].mean():.1%})")
+    print(f"Clean gas days (>=22h, no >60kWh/h spike): {daily['gas_day_clean'].sum():,} ({daily['gas_day_clean'].mean():.1%})")
     print(f"Gas catch-up spike days (>60 kWh/h): {daily['gas_has_catchup_spike'].sum():,}")
-    print(f"Valid elec days (>=22h): {daily['elec_day_clean'].sum():,} ({daily['elec_day_clean'].mean():.1%})")
+    print(f"Clean elec days (>=22h): {daily['elec_day_clean'].sum():,} ({daily['elec_day_clean'].mean():.1%})")
     print(f"Weather sources: {daily['weather_source'].value_counts().to_dict()}")
-    print(f"Saved:\n  - {parquet_path}\n  - {csv_path}\n  - {summary_path}")
+    print(f"Saved: {parquet_path}, {csv_path}, {summary_path}")
 
 
 if __name__ == "__main__":
